@@ -84,6 +84,39 @@ def _cites(rec):
     return 0
 
 
+def evidence_sentence(abstract, terms):
+    """从本条摘要里挑一句最能支撑判断的原句（逐字返回，不改写）。"""
+    if not abstract:
+        return ""
+    parts = re.split(r"(?<=[。！？!?；;])\s*|(?<=\.)\s+(?=[A-Z])", abstract)
+    best, best_hit = "", -1
+    for seg in parts:
+        s = seg.strip()
+        if len(s) < 12:
+            continue
+        hit = sum(1 for t in terms if t in s.lower())
+        if hit > best_hit:
+            best, best_hit = s, hit
+    if not best:
+        best = abstract.strip()[:160]
+    return best[:220]
+
+
+def group_event(abstract):
+    """是否真正报告了分组事件（组间比较/对照/干预 vs 对照），只做线索标注。"""
+    if not abstract:
+        return "unknown"
+    low = abstract.lower()
+    yes = any(k in low for k in ("compared with", "compared to", "between groups", "control group",
+                                 "intervention group", "组间", "对照组", "干预组", "与对照组", "相比"))
+    no = any(k in low for k in ("cross-sectional", "survey", "questionnaire", "横断面", "问卷"))
+    if yes:
+        return "yes"
+    if no:
+        return "no"
+    return "unclear"
+
+
 def score_one(rec, terms, current_year):
     title = _field(rec, "title") or ""
     abstract = _field(rec, "abstract") or ""
@@ -95,19 +128,28 @@ def score_one(rec, terms, current_year):
     c_norm = min(1.0, math.log1p(cites) / math.log1p(200)) if cites > 0 else 0.0
     score = 0.50 * t_cov + 0.30 * a_cov + 0.10 * recency + 0.10 * c_norm
     has_id = any(_field(rec, k) for k in ("doi", "pmid", "pmcid", "arxiv_id", "openalex_id"))
-    if t_cov >= 0.34 or (t_cov >= 0.20 and a_cov >= 0.15) or score >= 0.30:
-        decision = "include"
-    elif score >= 0.12 or has_id:
-        decision = "review"
+    blob_low = (title + " " + abstract).lower()
+    title_low = title.lower()
+    head_abs = (abstract or "").strip().lower()[:120]
+    retract = any(k in title_low for k in (
+        "retracted", "retraction", "erratum", "correction to", "corrigendum",
+        "comment on", "editorial", "撤稿", "更正", "勘误")) or \
+        any(head_abs.startswith(k) for k in ("retraction", "retracted", "erratum", "correction", "corrigendum"))
+    if retract:
+        decision, reason_code = "exclude", "R5"
+        reason = "撤稿/更正/勘误/评论/社论类记录，不进入候选集"
+    elif t_cov >= 0.34 or (t_cov >= 0.20 and a_cov >= 0.15) or score >= 0.30:
+        decision, reason_code = "include", ("R1" if t_cov >= 0.34 else ("R3" if score >= 0.30 else "R2"))
+        reason = "题名命中研究问题实词" if reason_code == "R1" else (
+            "题名+摘要共同命中" if reason_code == "R2" else "综合分达到纳入阈值")
+    elif score >= 0.12 or (has_id and t_cov >= 0.10):
+        decision, reason_code = "review", "R6"
+        reason = ("缺摘要，仅题名可比对，需人工确认相关性" if not abstract
+                  else "命中偏弱，需人工确认相关性")
     else:
-        decision = "exclude"
-    if decision == "exclude":
-        reason = "题名与摘要均未命中研究问题实词，且无可核验标识符"
-    elif decision == "review":
-        reason = ("缺摘要，仅题名可比对" if not abstract else "命中偏弱，需人工确认相关性")
-    else:
-        reason = "题名/摘要命中研究问题实词"
-    blob = (title + " " + abstract).lower()
+        decision, reason_code = "exclude", "R7"
+        reason = "题名与摘要均无明显命中，仅有元数据不足以进入候选"
+    blob = blob_low
     is_review = any(k in blob for k in ("systematic review", "meta-analysis", "meta analysis", "review of", "综述"))
     is_method = any(k in blob for k in ("method", "protocol", "framework", "algorithm", "pipeline", "方法", "框架", "算法"))
     if decision != "include":
@@ -136,6 +178,9 @@ def score_one(rec, terms, current_year):
         "tier": tier,
         "confidence": confidence,
         "reason": reason,
+        "reason_code": reason_code,
+        "evidence_sentence": evidence_sentence(abstract, terms),
+        "reports_group_event": group_event(abstract),
     }
 
 
@@ -157,6 +202,9 @@ def screen(merged, question, current_year=2026, extra_terms=""):
             "tier": s["tier"],
             "confidence": s["confidence"],
             "reason": s["reason"],
+            "reason_code": s["reason_code"],
+            "evidence_sentence": s["evidence_sentence"],
+            "reports_group_event": s["reports_group_event"],
         })
     rows.sort(key=lambda r: (-r["score"], -r["n_sources"], r["merged_id"]))
     for i, r in enumerate(rows, 1):
@@ -166,7 +214,7 @@ def screen(merged, question, current_year=2026, extra_terms=""):
     return {
         "question": question,
         "terms": terms,
-        "policy": "score=0.50*题名词覆盖+0.30*摘要词覆盖+0.10*时效+0.10*被引强度；不丢弃记录，只标注 include/review/exclude",
+        "policy": "score=0.50*题名词覆盖+0.30*摘要词覆盖+0.10*时效+0.10*被引强度；不丢弃记录，只标注 include/review/exclude；撤稿/更正/评论类硬排除（R5）；只有元数据、题名零命中的记录不再占用人工复核（R7）",
         "n_records": len(rows),
         "counts": counts,
         "ranking": rows,
@@ -177,7 +225,7 @@ def screen(merged, question, current_year=2026, extra_terms=""):
 def write_csv(path, screening):
     cols = ["rank", "merged_id", "year", "n_sources", "score",
             "title_coverage", "abstract_coverage", "decision", "tier", "confidence",
-            "matched_terms", "title"]
+            "reason_code", "reports_group_event", "matched_terms", "evidence_sentence", "title"]
     lines = [",".join(cols)]
     for r in screening["ranking"]:
         vals = []
